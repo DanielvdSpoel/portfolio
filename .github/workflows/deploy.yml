@@ -1,5 +1,9 @@
 name: Build and Deploy
 
+# Builds and pushes the image; on main it then commits the new tag to
+# k8s/deployment.yaml, and Argo CD (upcloud-cluster apps/portfolio, DAN-126) rolls it
+# out. No cluster credentials in GitHub.
+
 on:
   push:
     branches: [ main ]
@@ -40,12 +44,20 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     if: github.event_name == 'push'
+    # One deploy at a time on main; a newer merge replaces a pending older run (the newer
+    # commit contains the older one). Never cancels a running build.
+    concurrency:
+      group: ${{ github.ref == 'refs/heads/main' && 'deploy' || format('build-{0}', github.run_id) }}
+      cancel-in-progress: false
     permissions:
-      contents: read
+      contents: write   # the tag commit on main
       packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          # Keeps the token out of .git; the deploy step passes it to git itself.
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -62,6 +74,7 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # sha-<full commit> is the tag the deploy step commits to k8s/deployment.yaml.
           tags: |
             type=ref,event=branch
             type=ref,event=pr
@@ -69,6 +82,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=sha,prefix={{branch}}-
+            type=sha,format=long
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Docker image
@@ -82,34 +96,15 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  deploy:
-    runs-on: ubuntu-latest
-    needs: build-and-push
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    environment: production
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Setup kubectl
-        uses: azure/setup-kubectl@v5
-        with:
-          version: 'latest'
-
-      - name: Set up kubeconfig
+      # Deploy: only a push to main, never a tag or another branch. Forward-only and
+      # retried on push races (see the script). Pushed with GITHUB_TOKEN, so the commit
+      # starts no new workflow run (and carries [skip ci] as well).
+      - name: Commit the new image tag
+        if: github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p ~/.kube
-          echo "${{ secrets.KUBECONFIG }}" | base64 -d > ~/.kube/config
-          chmod 600 ~/.kube/config
-
-      - name: Update deployment image
-        run: |
-          kubectl set image deployment/portfolio-app \
-            portfolio=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main-${GITHUB_SHA:0:7} \
-            -n portfolio
-          kubectl rollout status deployment/portfolio-app -n portfolio --timeout=300s
-
-      - name: Verify deployment
-        run: |
-          kubectl get pods -n portfolio
-          kubectl get ingress -n portfolio
+          basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $basic"
+          .github/scripts/bump-image-tag.sh

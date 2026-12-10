@@ -8,7 +8,8 @@ metadata:
     app.kubernetes.io/component: web
     app.kubernetes.io/version: "1.0.0"
 spec:
-  replicas: 2
+  # No replicas: the HorizontalPodAutoscaler (hpa.yaml, minReplicas 3) owns it. A value
+  # here would make every sync scale the Deployment back before the HPA corrects it.
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -36,7 +37,7 @@ spec:
         - name: ghcr-secret
       containers:
       - name: portfolio
-        image: ghcr.io/danielvdspoel/portfolio:latest
+        image: ghcr.io/danielvdspoel/portfolio:main-67a31c1
         imagePullPolicy: Always
         ports:
         - containerPort: 8080

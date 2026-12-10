@@ -1,6 +1,6 @@
 # danielvdspoel.com
 
-Personal portfolio site. Vue 3 + TypeScript + Vite, served by nginx in a container, deployed to Kubernetes.
+Personal portfolio site. Vue 3 + TypeScript + Vite, served by nginx in a container, deployed to Kubernetes by Argo CD.
 
 ## Tech stack
 
@@ -45,90 +45,37 @@ docker run --rm -p 8080:8080 portfolio:local
 
 ## Deployment
 
-Pushes to `main` are built by GitHub Actions (`.github/workflows/deploy.yml`), pushed to GitHub Container Registry as `ghcr.io/danielvdspoel/portfolio`, and rolled out via `kubectl set image` to the `portfolio` namespace.
+Argo CD deploys the site from `k8s/` on `main` (Application `portfolio` in
+[upcloud-cluster](https://github.com/DanielvdSpoel/upcloud-cluster) `apps/portfolio/`,
+DAN-126). Merging to `main` is the deploy:
 
-Kubernetes manifests live in `k8s/`:
+1. GitHub Actions (`.github/workflows/deploy.yml`) lints, type-checks and builds, then
+   pushes `ghcr.io/danielvdspoel/portfolio:sha-<commit>` (plus `latest` and `main-<short>`).
+2. On `main` it commits that tag to `k8s/deployment.yaml`
+   (`.github/scripts/bump-image-tag.sh`, message `deploy: portfolio sha-… [skip ci]`).
+3. Argo CD sees the commit and rolls out the new image within a few minutes.
+
+GitHub holds no cluster credentials. To roll back, revert the deploy commit (or set an
+older `sha-…` tag in `k8s/deployment.yaml`) and merge. Changes to the manifests go through
+git as well: Argo CD reverts manual `kubectl edit`s (selfHeal).
+
+Kubernetes manifests live in `k8s/` (namespace `portfolio`):
 
 | File | Purpose |
 | --- | --- |
-| `deployment.yaml` | App Deployment (2 replicas, rolling, zero-downtime) |
+| `deployment.yaml` | App Deployment (rolling, zero-downtime); the image tag CI bumps |
+| `hpa.yaml` | HorizontalPodAutoscaler, 3 to 10 replicas (it owns the replica count) |
 | `service.yaml` | ClusterIP Service |
-| `ingress.yaml` | Ingress (Traefik, four hostnames) |
-| `deployer-rbac.yaml` | ServiceAccount + Role + RoleBinding for the CI deployer |
+| `ingress.yaml` | Ingress (Traefik, four hostnames), TLS from cert-manager's `letsencrypt-dns01` issuer (the hosts are proxied by Cloudflare) |
 
 The nginx config is baked into the container image (see `Dockerfile` + `nginx.conf`), so there's no ConfigMap to manage.
 
-## Cluster bootstrap
-
-One-time setup on a fresh cluster:
-
-```sh
-kubectl create namespace portfolio
-kubectl apply -f k8s/
-```
-
-Then create the two secrets that can't live in git (see below).
-
-### Secret 1: `ghcr-secret` (image pull)
-
-The deployment references a private image at `ghcr.io/danielvdspoel/portfolio`. The cluster needs a pull credential.
-
-1. Create a GitHub PAT (classic) at https://github.com/settings/tokens with **`read:packages`** scope only. Long expiry recommended.
-2. Create the pull secret:
-
-```sh
-kubectl create secret docker-registry ghcr-secret \
-  --docker-server=ghcr.io \
-  --docker-username=DanielvdSpoel \
-  --docker-password=<PAT> \
-  --namespace=portfolio
-```
-
-### Secret 2: `KUBECONFIG` (GitHub Actions)
-
-The deploy job needs a kubeconfig to reach the cluster. Don't upload your admin config — mint a scoped one for the `github-deployer` ServiceAccount defined in `k8s/deployer-rbac.yaml`.
-
-Run this from a machine that already has admin `kubectl` access:
-
-```sh
-# Mint a long-lived token (1 year)
-TOKEN=$(kubectl create token github-deployer -n portfolio --duration=8760h)
-
-# Pull cluster info from current kubeconfig
-CLUSTER_NAME=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')
-CLUSTER_SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
-CLUSTER_CA=$(kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
-
-# Build the kubeconfig
-cat > /tmp/gh-kubeconfig.yaml <<EOF
-apiVersion: v1
-kind: Config
-clusters:
-  - name: ${CLUSTER_NAME}
-    cluster:
-      server: ${CLUSTER_SERVER}
-      certificate-authority-data: ${CLUSTER_CA}
-contexts:
-  - name: github-deployer
-    context:
-      cluster: ${CLUSTER_NAME}
-      namespace: portfolio
-      user: github-deployer
-current-context: github-deployer
-users:
-  - name: github-deployer
-    user:
-      token: ${TOKEN}
-EOF
-
-# Base64-encode for the GitHub secret
-base64 -w0 /tmp/gh-kubeconfig.yaml
-rm /tmp/gh-kubeconfig.yaml
-```
-
-Copy the base64 output into a new repository secret named `KUBECONFIG` at https://github.com/DanielvdSpoel/portfolio/settings/secrets/actions.
-
-The token has a 1-year lifetime — set a calendar reminder to rotate by re-running the snippet above.
+What is not in this repo (decision #99: the app repo only deploys into its own namespace):
+the `portfolio` Namespace and its Pod Security labels, the Argo CD AppProject and
+Application (all in upcloud-cluster `apps/portfolio/application.yml`), and the image pull
+secret `ghcr-secret`, which a ClusterExternalSecret in upcloud-cluster puts in every
+namespace. The AppProject allows only the kinds above; a new kind (e.g. a ConfigMap) has to
+be added there first, or the sync fails.
 
 ## Project layout
 
