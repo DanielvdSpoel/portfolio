@@ -4,7 +4,8 @@ metadata:
   name: portfolio-ingress
   namespace: portfolio
   annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-prod
+    # DNS-01: the hosts are proxied by Cloudflare, so HTTP-01 fails at renewal (DAN-159).
+    cert-manager.io/cluster-issuer: letsencrypt-dns01
 spec:
   ingressClassName: traefik
   tls:
